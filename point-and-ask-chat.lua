@@ -5,7 +5,18 @@
 local C = {}
 
 local HOME = os.getenv("HOME")
-C.claudePath = HOME .. "/.local/bin/claude"
+-- Find the Claude Code command line tool wherever it was installed.
+local function findClaude()
+  for _, p in ipairs({ HOME .. "/.local/bin/claude", HOME .. "/.claude/local/claude", "/opt/homebrew/bin/claude",
+                       "/usr/local/bin/claude", HOME .. "/.npm-global/bin/claude", HOME .. "/.bun/bin/claude" }) do
+    if hs.fs.attributes(p) then return p end
+  end
+  local out = hs.execute("/bin/zsh -lc 'command -v claude' 2>/dev/null") or ""
+  out = out:gsub("%s+$", "")
+  if out ~= "" and hs.fs.attributes(out) then return out end
+  return HOME .. "/.local/bin/claude"
+end
+C.claudePath = findClaude()
 C.model      = "sonnet"   -- "haiku" is faster, "opus" is smartest
 C.dir        = HOME .. "/Library/Caches/point-and-ask"   -- where Claude runs
 
@@ -126,7 +137,7 @@ function C.ask(question)
     end,
   })
   if not C.task then
-    js("showError", "Couldn't start Claude Code at " .. C.claudePath)
+    js("showError", "Couldn't start Claude Code. Install it from claude.com/claude-code and sign in, then try again.")
     js("endAssistant")
   end
 end
@@ -199,6 +210,7 @@ local function chatHTML(o)
     <button class="round" id="more" title="More">⋯</button>
   </div>
   <div class="menu" id="menu">
+    <div id="openVoice">Talk in the Claude app (voice mode)</div>
     <div id="openApp">Continue in the Claude app</div>
     <div id="copy">Copy last answer</div>
   </div>
@@ -280,6 +292,7 @@ document.addEventListener('click', e => {
   const a = e.target.closest('a'); if (a) { e.preventDefault(); post({type:'link', url:a.href}); }
 });
 $('openApp').onclick = () => post({type:'openApp'});
+$('openVoice').onclick = () => post({type:'openApp', voice:true});
 $('copy').onclick = () => post({type:'copy', text:lastAnswer});
 mic.onclick = () => { q.focus(); mic.classList.add('on'); post({type:'mic'}); };
 q.addEventListener('blur', () => mic.classList.remove('on'));
@@ -342,12 +355,16 @@ function C.open(o)
       local f = C.win:frame()
       C.win:frame({ x = f.x + (b.dx or 0), y = f.y + (b.dy or 0), w = f.w, h = f.h })
     elseif b.type == "openApp" then
-      local qn = o.question
-      hs.timer.doAfter(0, function() C.close(); if o.openInApp then o.openInApp(qn) end end)
+      local qn, hist, voice = o.question, C.history, b.voice
+      hs.timer.doAfter(0, function()
+        C.close()
+        if o.openInApp then o.openInApp(qn, { history = hist, voice = voice }) end
+      end)
     elseif b.type == "call" and o.startCall and not C.task then
       local call = { session = C.session, history = C.history, context = C.context,
                      imagePath = C.imagePath, appName = o.appName, preview = o.preview,
-                     anchor = C.win and C.win:frame() }
+                     anchor = C.win and C.win:frame(), claudeIconURL = o.claudeIconURL,
+                     dictate = o.dictate, openInApp = o.openInApp }
       hs.timer.doAfter(0, function() C.close(); o.startCall(call) end)
     elseif b.type == "close" then
       hs.timer.doAfter(0, C.close)

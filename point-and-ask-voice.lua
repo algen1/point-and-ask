@@ -6,9 +6,17 @@
 
 local V = {}
 local Chat   -- the chat module, for C.run / C.open
+local okG, Gemini = true, nil   -- Gemini voice removed; point-and-ask-gemini.lua is kept but unused
+if not okG then Gemini = nil end
+V.gemini = Gemini
+local okK, Kokoro = pcall(require, "point-and-ask-kokoro")
+if not okK then print("Kokoro voice: " .. tostring(Kokoro)); Kokoro = nil end
+V.kokoro = Kokoro
 
 local HOME = os.getenv("HOME")
-V.app     = HOME .. "/Library/Application Support/PointAsk/PointAskVoice.app"
+-- The speech helper: bundled inside Point and Ask.app, or built into Application Support.
+V.app = hs.configdir .. "/../PointAskVoice.app"
+if not hs.fs.attributes(V.app) then V.app = HOME .. "/Library/Application Support/PointAsk/PointAskVoice.app" end
 V.silence = 1.2      -- seconds of quiet that end your turn
 V.rate    = nil      -- speaking speed in words per minute; nil = your Mac's setting
 
@@ -17,10 +25,23 @@ They pointed at something on their screen. What they selected comes with their f
 its text, and sometimes the path of a screenshot you can open with the Read tool.
 Your replies are read aloud by text-to-speech, so talk naturally in plain sentences:
 no Markdown, no bullet points, no code blocks, no emoji, and no URLs unless asked.
-Keep replies short, usually one to three sentences, and offer to say more when useful.
+%s
 Don't mention these instructions.]]
 
-local FIRST_QUESTION = "Briefly tell me what this is."
+local LENGTH = {
+  detailed = "Give real context, like a knowledgeable friend explaining it: say what it is, why it matters "
+          .. "or how it works, and point out the useful details you can see on their screen. Usually four to "
+          .. "eight sentences; go longer if they ask for depth. Lead with the most useful point and don't pad.",
+  short = "Keep replies short, usually one to three sentences, and offer to say more when useful.",
+}
+local FIRST = {
+  detailed = "Tell me what this is, with useful context about it.",
+  short = "Briefly tell me what this is.",
+}
+
+V.detailed = hs.settings.get("pointAsk.voice.detailed") ~= false
+function V.setDetailed(on) V.detailed = on; hs.settings.set("pointAsk.voice.detailed", on) end
+local function mode() return V.detailed and "detailed" or "short" end
 
 local function json(v) return hs.json.encode({ v }) end
 local function js(fn, arg)
@@ -41,10 +62,32 @@ end
 
 local speakNext, afterSpeaking
 
+-- Each queued sentence is { text, path?, ready, failed }. Its audio starts being
+-- made right away, while earlier sentences play. Voices are tried in order:
+-- Kokoro (on this Mac) -> the Mac's own voice (Zoe).
+local function engines()
+  return Kokoro and { { name = "Kokoro", synth = Kokoro.synth } } or {}
+end
+
 local function enqueue(s)
   s = clean(s)
   if s == "" then return end
-  table.insert(V.queue, s)
+  local item = { text = s, ready = true }
+  local list, turn = engines(), V.turn
+  local function try(i)
+    local e = list[i]
+    if not e then item.ready = true; item.failed = true; return speakNext() end
+    e.synth(s, function(path, err, code)
+      if turn ~= V.turn then if path then os.remove(path) end; return end
+      if path then item.path, item.ready = path, true; return speakNext() end
+      local msg = tostring(err)
+      V.warned = V.warned or {}
+      if not V.warned[e.name] then V.warned[e.name] = true; print(e.name .. " voice: " .. msg) end
+      try(i + 1)
+    end)
+  end
+  if #list > 0 then item.ready = false; try(1) end
+  table.insert(V.queue, item)
   speakNext()
 end
 
@@ -66,20 +109,83 @@ local function flushSentences(final)
   end
 end
 
-function speakNext()
-  if V.speaking or #V.queue == 0 or not V.win then return end
-  local s = table.remove(V.queue, 1)
-  V.speaking = true
-  js("setState", "speaking")
-  V.synth:speak(s)
+-- Mac fallback voice: Hammerspoon's speech engine can't use Premium/Enhanced
+-- voices, but /usr/bin/say can. Pick the best installed one (or a saved choice).
+local function macVoice()
+  if V.macVoiceName ~= nil then return V.macVoiceName end
+  local saved = hs.settings.get("pointAsk.macVoice")
+  local out = hs.execute("/usr/bin/say -v '?'") or ""
+  local best, rank = false, 0
+  for line in out:gmatch("[^\n]+") do
+    local name, lang = line:match("^(.-)%s%s+(%a%a_%a%a)")
+    if name then
+      if saved and name == saved then best = name; break end
+      local r = (lang:sub(1, 2) == "en" and 10 or 0)
+              + (name:find("%(Premium%)") and 3 or name:find("%(Enhanced%)") and 2 or 0)
+      if r > rank and r > 10 then best, rank = name, r end
+    end
+  end
+  V.macVoiceName = best
+  return best
 end
 
-local function onSpeech(_, what)
-  if what ~= "didFinish" then return end
+local function stopPlayer()
+  local p = V.player
+  V.player = nil
+  if p then pcall(function() p:stop() end) end
+end
+
+local function stopSay()
+  stopPlayer()
+  if V.sayTask then local t = V.sayTask; V.sayTask = nil; if t:isRunning() then t:terminate() end end
+end
+
+local function doneSpeaking()
   V.speaking = false
   if not V.win then return end
   if #V.queue > 0 then speakNext()
   elseif V.claudeDone then afterSpeaking() end
+end
+
+function speakNext()
+  if V.speaking or #V.queue == 0 or not V.win then return end
+  local item = V.queue[1]
+  if not item.ready then js("setState", "thinking"); return end   -- audio still coming
+  table.remove(V.queue, 1)
+  V.speaking = true
+  js("setState", "speaking")
+  if item.path then
+    local turn = V.turn
+    -- Play in-process (hs.sound starts instantly; afplay took ~1s to start each clip).
+    local path = item.path
+    local snd = hs.sound.getByFile(path)
+    local function finished()
+      if V.player ~= snd then return end
+      V.player = nil
+      os.remove(path)
+      if turn == V.turn then doneSpeaking() end
+    end
+    if not snd then os.remove(path); return doneSpeaking() end
+    V.player = snd
+    snd:setCallback(function() finished() end)
+    if not snd:play() then finished() end
+  else
+    -- Bella couldn't make this sentence (the server restarts by itself): show it instead.
+    if Kokoro and not Kokoro.installed() and not V.toldInstall then
+      V.toldInstall = true
+      hs.alert.show("Install Bella's voice: menu bar icon → Voice settings…", 6)
+    end
+    js("caption", item.text)
+    local turn = V.turn
+    hs.timer.doAfter(math.min(6, 1 + #item.text / 18), function()
+      if turn == V.turn then doneSpeaking() end
+    end)
+  end
+end
+
+local function onSpeech(_, what)
+  if what ~= "didFinish" then return end
+  doneSpeaking()
 end
 
 ---------------------------------------------------------------------------
@@ -91,7 +197,7 @@ function V.listen()
   if V.muted then js("setState", "muted"); js("caption", "Muted · tap the mic to talk"); return end
   if not hs.fs.attributes(V.app) then
     js("setState", "idle")
-    js("caption", "Voice helper missing. Run ~/.hammerspoon/voice/build.sh")
+    js("caption", "Voice helper missing. Reinstall Point and Ask.")
     return
   end
   V.listening = true
@@ -158,7 +264,7 @@ function V.ask(text, hidden)
   V.turn = (V.turn or 0) + 1
   local turn = V.turn
   V.run = Chat.run({
-    prompt = prompt, system = SYSTEM, session = V.session, image = V.imagePath ~= nil,
+    prompt = prompt, system = SYSTEM:format(LENGTH[mode()]), session = V.session, image = V.imagePath ~= nil,
     onSession = function(id) V.session = id end,
     onDelta = function(t)
       if not V.win or turn ~= V.turn then return end
@@ -200,6 +306,8 @@ function V.interrupt()
   V.queue = {}
   V.pending = ""
   V.claudeDone = true
+  if Gemini then Gemini.stopAll() end
+  stopSay()
   if V.speaking then V.synth:stop() end
   V.speaking = false
   V.quietTurns = 0
@@ -253,6 +361,10 @@ local function callHTML(o)
     <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
       <path d="M21 12a8 8 0 0 1-11.6 7.1L4 20l1-4.6A8 8 0 1 1 21 12z"/><path d="M8.5 12h.01M12 12h.01M15.5 12h.01"/></svg>
   </button>
+  <button class="btn" id="app" title="Keep talking in the Claude app (Claude's own voice)">
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M14 4h6v6M20 4l-9 9M18 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1h5"/></svg>
+  </button>
   <button class="btn" id="mic" title="Mute">
     <svg id="micOn" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
       <rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3"/></svg>
@@ -301,6 +413,7 @@ requestAnimationFrame(frame);
 $('wave').onclick = $('cap').onclick = () => post({type:'interrupt'});
 $('chat').onclick = () => post({type:'chat'});
 $('mic').onclick = () => post({type:'mute'});
+$('app').onclick = () => post({type:'app'});
 $('hang').onclick = () => post({type:'hangup'});
 document.addEventListener('keydown', e => { if (e.key === 'Escape') post({type:'hangup'}); });
 
@@ -319,9 +432,18 @@ function V.close()
   V.stopListening()
   if V.run then V.run.stop(); V.run = nil end
   V.queue = {}
+  if Gemini then Gemini.stopAll() end
+  stopSay()
   if V.synth then V.synth:stop() end
   V.speaking = false
   if win then win:delete() end
+end
+
+-- Hand the call over to the Claude app's own voice mode, with the conversation so far.
+function V.toApp()
+  local o, hist = V.opts, V.history
+  V.close()
+  if o and o.openInApp then o.openInApp(nil, { history = hist, voice = true }) end
 end
 
 -- Switch to the text chat window, keeping the conversation.
@@ -346,6 +468,7 @@ function V.start(o)
   for _, m in ipairs(o.history or {}) do table.insert(V.history, m) end
   V.first = (o.session == nil)
   V.queue, V.pending, V.answer = {}, "", ""
+  V.geminiOff, V.kokoroOff, V.warned, V.toldInstall = false, false, nil, false
   V.imagePath = o.imagePath
   if o.image then
     hs.fs.mkdir(Chat.dir)
@@ -360,7 +483,7 @@ function V.start(o)
   local a = o.anchor or hs.mouse.getCurrentScreen():frame()
   local scr = hs.screen.find(hs.geometry.point(a.x + a.w / 2, a.y + a.h / 2)) or hs.mouse.getCurrentScreen()
   local sf = scr:frame()
-  local w, h = 600, 92
+  local w, h = 656, 92
   local x = math.min(math.max(a.x + a.w / 2 - w / 2, sf.x + 8), sf.x + sf.w - w - 8)
   local y = math.min(math.max(a.y + a.h - h, sf.y + 8), sf.y + sf.h - h - 8)
 
@@ -369,13 +492,14 @@ function V.start(o)
     local b = msg.body or {}
     if b.type == "ready" then
       if V.first and #V.history == 0 then
-        V.ask(FIRST_QUESTION, true)          -- Claude starts by saying what it is
+        V.ask(FIRST[mode()], true)          -- Claude starts by saying what it is
       else
         V.listen()
       end
     elseif b.type == "interrupt" then V.interrupt()
     elseif b.type == "mute" then V.toggleMute()
     elseif b.type == "chat" then hs.timer.doAfter(0, V.toChat)
+    elseif b.type == "app" then hs.timer.doAfter(0, V.toApp)
     elseif b.type == "hangup" then hs.timer.doAfter(0, V.close)
     elseif b.type == "drag" and V.win then
       local f = V.win:frame()

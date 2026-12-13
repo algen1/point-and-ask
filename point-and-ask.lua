@@ -12,7 +12,9 @@
 local M = {}
 local Chat = require("point-and-ask-chat")
 local Voice = require("point-and-ask-voice")
-M.chat, M.voice = Chat, Voice
+local okS, Settings = pcall(require, "point-and-ask-settings")
+if not okS then print("Settings window: " .. tostring(Settings)); Settings = nil end
+M.chat, M.voice, M.settings = Chat, Voice, Settings
 
 -- Settings you can change ------------------------------------------------
 M.hotkeyMods   = { "ctrl", "alt" }   -- Ctrl + Option ...
@@ -28,6 +30,20 @@ M.listenOnOpen = false  -- start dictation as soon as the chat bar opens
 M.attachShot   = false  -- also attach a screenshot when the selection has text
 M.answerHere   = true   -- answer in a small floating window (false = open the Claude app)
 ----------------------------------------------------------------------------
+
+-- Settings changed in the Settings window are saved here and restored on start.
+local PREFS = { "answerHere", "listenOnOpen", "includeText", "attachShot", "newChat", "autoSend" }
+function M.savePrefs()
+  for _, k in ipairs(PREFS) do hs.settings.set("pointAsk.pref." .. k, M[k]) end
+  hs.settings.set("pointAsk.pref.model", Chat.model)
+end
+function M.loadPrefs()
+  for _, k in ipairs(PREFS) do
+    local v = hs.settings.get("pointAsk.pref." .. k)
+    if v ~= nil then M[k] = v end
+  end
+  Chat.model = hs.settings.get("pointAsk.pref.model") or Chat.model
+end
 
 local ax     = hs.axuielement
 local types  = hs.eventtap.event.types
@@ -339,29 +355,108 @@ local function snapshot(f)
   return s:snapshot({ x = x1 - sf.x, y = y1 - sf.y, w = x2 - x1, h = y2 - y1 })
 end
 
-local function sendToClaude(img, message)
+-- Find the first accessibility element in the Claude app that matches test(role, label).
+local function findInClaude(test)
+  local app = hs.application.applicationsForBundleID(M.claudeBundle)[1]
+  if not app then return nil end
+  local n, found = 0, nil
+  local function walk(e, d)
+    if found or d > 60 or n > 12000 then return end
+    n = n + 1
+    local role = e:attributeValue("AXRole") or ""
+    local label = (e:attributeValue("AXTitle") or "") .. " " .. (e:attributeValue("AXDescription") or "")
+    if test(role, label) then found = e; return end
+    for _, c in ipairs(e:attributeValue("AXChildren") or {}) do walk(c, d + 1) end
+  end
+  walk(hs.axuielement.applicationElement(app), 0)
+  return found
+end
+
+-- Call cb(el) once test matches, checking every 0.25s for up to `secs`; cb(nil) on timeout.
+local function waitForClaude(test, secs, cb)
+  local tries = math.floor(secs / 0.25)
+  local function try()
+    local el = findInClaude(test)
+    if el or tries <= 0 then return cb(el) end
+    tries = tries - 1
+    hs.timer.doAfter(0.25, try)
+  end
+  try()
+end
+
+local function isChatBox(role, label) return role == "AXTextArea" and label:find("Write your prompt", 1, true) end
+local function isVoiceButton(role, label) return role == "AXButton" and label:lower():find("voice mode", 1, true) end
+
+-- Open a new chat in the Claude app (the Claude tab, never a Code session), paste the
+-- screenshot and message, send, and with voice=true start Claude's own voice mode.
+local function sendToClaude(img, message, voice)
   local saved = hs.pasteboard.readAllData()
+  local function restore()
+    hs.timer.doAfter(1.5, function() if saved and next(saved) then hs.pasteboard.writeAllData(saved) end end)
+  end
   hs.application.launchOrFocusByBundleID(M.claudeBundle)
 
-  hs.timer.doAfter(0.7, function()
-    if M.newChat then hs.eventtap.keyStroke({ "cmd" }, "n") end
-    hs.timer.doAfter(M.newChat and 0.7 or 0.1, function()
-      if img then
-        hs.pasteboard.writeObjects(img)
-        hs.eventtap.keyStroke({ "cmd" }, "v")            -- paste the screenshot
+  hs.timer.doAfter(0.6, function()
+    local app = hs.application.applicationsForBundleID(M.claudeBundle)[1]
+    if not app then hs.alert.show("Couldn't open the Claude app"); return end
+    app:activate()
+    app:selectMenuItem({ "Go", "Claude" })                 -- the chat tab, not Code
+    hs.timer.doAfter(0.6, function()
+      if M.newChat then
+        if not app:selectMenuItem({ "File", "New Chat" }) then app:selectMenuItem({ "File", "New Session" }) end
       end
-      hs.timer.doAfter(img and M.uploadDelay or 0.1, function()
-        hs.pasteboard.setContents(message)
-        hs.eventtap.keyStroke({ "cmd" }, "v")            -- paste the question
-        hs.timer.doAfter(0.3, function()
-          if M.autoSend then hs.eventtap.keyStroke({}, "return") end
-          hs.timer.doAfter(1.5, function()               -- put your clipboard back
-            if saved and next(saved) then hs.pasteboard.writeAllData(saved) end
+      waitForClaude(isChatBox, 6, function(box)
+        if not box then
+          hs.alert.show("Couldn't find Claude's chat box. Open a new chat and try again.")
+          return
+        end
+        box:setAttributeValue("AXFocused", true)
+        if img then
+          hs.pasteboard.writeObjects(img)
+          hs.eventtap.keyStroke({ "cmd" }, "v")            -- paste the screenshot
+        end
+        hs.timer.doAfter(img and M.uploadDelay or 0.1, function()
+          hs.pasteboard.setContents(message)
+          hs.eventtap.keyStroke({ "cmd" }, "v")            -- paste the message
+          hs.timer.doAfter(0.3, function()
+            if M.autoSend or voice then hs.eventtap.keyStroke({}, "return") end
+            restore()
+            if not voice then return end
+            hs.timer.doAfter(1.0, function()
+              waitForClaude(isVoiceButton, 8, function(btn)
+                if btn then btn:performAction("AXPress")
+                else hs.alert.show("Tap the voice button in Claude to keep talking") end
+              end)
+            end)
           end)
         end)
       end)
     end)
   end)
+end
+
+-- What gets pasted into the Claude app: the selection, plus the conversation so far.
+local function handoffMessage(question, context, extra)
+  extra = extra or {}
+  local hist = extra.history or {}
+  local parts = {}
+  if #hist > 0 then
+    table.insert(parts, "I was asking about something on my screen: " .. context)
+    table.insert(parts, "\nOur conversation so far:")
+    for i = math.max(1, #hist - 11), #hist do
+      local m = hist[i]
+      local t = m.text or ""
+      if #t > 800 then t = t:sub(1, 800) .. "…" end
+      table.insert(parts, (m.role == "user" and "Me: " or "You: ") .. t)
+    end
+    table.insert(parts, extra.voice and "\nI'm switching to voice now. Please pick up from here, briefly."
+                                     or "\nLet's continue here.")
+  else
+    table.insert(parts, (question or (extra.voice and "I want to talk about this. Say briefly what you see, then I'll ask."
+                                                   or "Tell me about this.")))
+    table.insert(parts, "\n---\nSelected on screen: " .. context)
+  end
+  return table.concat(parts, "\n")
 end
 
 local function chatBarHTML(thumb, appName, icon)
@@ -385,7 +480,13 @@ local function chatBarHTML(thumb, appName, icon)
   .mic:hover{background:rgba(255,255,255,.16)}
   .mic.on{background:#d97757;color:#fff}
   .mic svg{width:19px;height:19px}
+  .x{all:unset;position:absolute;left:6px;top:2px;width:22px;height:22px;border-radius:11px;z-index:2;
+     background:#3a3a3c;border:1px solid rgba(255,255,255,.18);color:#c8c8cc;cursor:pointer;
+     display:flex;align-items:center;justify-content:center;box-shadow:0 2px 6px rgba(0,0,0,.45)}
+  .x:hover{background:#4a4a4d;color:#fff}
+  .x svg{width:10px;height:10px}
 </style></head><body>
+<button class="x" id="x" title="Close (Esc)"><svg viewBox="0 0 10 10" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M2 2l6 6M8 2l-6 6"/></svg></button>
 <div class="bar">
   ]] .. (icon and ('<img class="logo" src="' .. icon .. '">') or "") .. [[
   ]] .. (thumb and ('<img class="thumb" src="' .. thumb .. '">') or "") .. [[
@@ -410,6 +511,7 @@ local function chatBarHTML(thumb, appName, icon)
     if (e.key === 'Escape') post({type:'cancel'});
   });
   go.onclick = () => q.value.trim() ? ask() : post({type:'call'});
+  document.getElementById('x').onclick = () => post({type:'cancel'});
   const mic = document.getElementById('mic');
   mic.onclick = () => { q.focus(); mic.classList.add('on'); post({type:'mic'}); };
   q.addEventListener('blur', () => mic.classList.remove('on'));
@@ -525,8 +627,9 @@ function onPicked(el)
         appName = M.lastApp, preview = preview, anchor = M.lastBarFrame,
         claudeIconURL = M.claudeIconURL, dictate = M.startDictation,
         startCall = Voice.start,
-        openInApp = function()
-          sendToClaude(img, (question or "Tell me about this.") .. "\n\n---\nSelected on screen: " .. context)
+        openInApp = function(q, extra)
+          extra = extra or {}
+          sendToClaude(img, handoffMessage(q or question, context, extra), extra.voice)
         end,
       }
     end
@@ -545,46 +648,94 @@ end
 
 function M.debugState() return state end   -- for troubleshooting
 
+-- Quit: close any windows, stop Bella's voice server, then quit Hammerspoon,
+-- which runs Point and Ask. Open Hammerspoon (or log in) to start it again.
+function M.quit()
+  pcall(stopPicking)
+  pcall(Chat.close)
+  pcall(Voice.close)
+  if Settings then pcall(Settings.close) end
+  if Voice.kokoro then pcall(Voice.kokoro.stop) end
+  -- Keep the timer in M: an unreferenced timer can be garbage-collected before it fires.
+  M.quitTimer = hs.timer.doAfter(0.2, function()
+    local me = hs.application.applicationForPID(hs.processInfo.processID)
+    if me then me:kill() end
+    M.quitTimer = hs.timer.doAfter(1.0, function() os.exit(0) end)   -- if it's still running
+  end)
+end
+
 function M.init()
+  M.loadPrefs()
+  if Settings then Settings.init(M, Chat, Voice) end
   Voice.init(Chat)
   M.hotkey = hs.hotkey.bind(M.hotkeyMods, M.hotkeyKey, M.start)
 
+-- Menu bar icon: a pointer with little "click" sparks.
+function M.menuIcon()
+  local k = 2                                   -- draw at 2x for Retina
+  local c = hs.canvas.new({ x = 0, y = 0, w = 18 * k, h = 18 * k })
+  local white = { white = 1, alpha = 1 }
+  local function line(x1, y1, x2, y2)
+    return { type = "segments", action = "stroke", strokeColor = white, strokeWidth = 1.5 * k,
+             strokeCapStyle = "round", coordinates = { { x = x1 * k, y = y1 * k }, { x = x2 * k, y = y2 * k } } }
+  end
+  c:appendElements(
+    line(7, 1.2, 7, 3.6),          -- spark: up
+    line(2.4, 2.4, 4.1, 4.1),      -- spark: up-left
+    line(1.2, 7, 3.6, 7),          -- spark: left
+    line(11.6, 2.4, 10.2, 3.8),    -- spark: up-right
+    line(2.4, 11.6, 3.8, 10.2),    -- spark: down-left
+    { type = "segments", action = "stroke", closed = true, strokeColor = white, strokeWidth = 1.5 * k,
+      strokeJoinStyle = "round",
+      coordinates = { { x = 7 * k, y = 7 * k }, { x = 9.8 * k, y = 16.4 * k }, { x = 11.5 * k, y = 12.6 * k },
+                      { x = 15.6 * k, y = 11.2 * k } } })      -- the pointer
+  local img = c:imageFromCanvas()
+  c:delete()
+  return img:setSize({ w = 18, h = 18 })
+end
+
   M.menu = hs.menubar.new()
-  M.menu:setTitle("✳︎")
+  M.menu:setIcon(M.menuIcon(), true)          -- template: follows light/dark menu bar
   M.menu:setTooltip("Point and Ask for Claude")
   M.menu:setMenu(function()
     return {
-      { title = "Point and Ask…   " .. M.hotkeyLabel, fn = function()
-          hs.timer.doAfter(0.2, M.start) end },
+      { title = "Point and Ask…   " .. M.hotkeyLabel, fn = function() hs.timer.doAfter(0.2, M.start) end },
       { title = "-" },
-      { title = "Open Claude", fn = function()
-          hs.application.launchOrFocusByBundleID(M.claudeBundle) end },
-      { title = "Answer in small window", checked = M.answerHere,
-        fn = function() M.answerHere = not M.answerHere end },
-      { title = "Model", menu = {
-          { title = "Haiku (fastest)", checked = Chat.model == "haiku", fn = function() Chat.model = "haiku" end },
-          { title = "Sonnet", checked = Chat.model == "sonnet", fn = function() Chat.model = "sonnet" end },
-          { title = "Opus (smartest)", checked = Chat.model == "opus", fn = function() Chat.model = "opus" end },
-      } },
+      { title = "Settings…", shortcut = ",", fn = function() if Settings then Settings.open() end end },
+      { title = "Voice settings…", fn = function() if Settings then Settings.open("voice") end end },
       { title = "-" },
-      { title = "Open new chat each time", checked = M.newChat,
-        fn = function() M.newChat = not M.newChat end },
-      { title = "Send automatically", checked = M.autoSend,
-        fn = function() M.autoSend = not M.autoSend end },
-      { title = "Include text from selection", checked = M.includeText,
-        fn = function() M.includeText = not M.includeText end },
-      { title = "Also attach a screenshot", checked = M.attachShot,
-        fn = function() M.attachShot = not M.attachShot end },
-      { title = "Start listening when the bar opens", checked = M.listenOnOpen,
-        fn = function() M.listenOnOpen = not M.listenOnOpen end },
-      { title = "-" },
-      { title = "Edit settings…", fn = function()
-          hs.execute("open -t " .. os.getenv("HOME") .. "/.hammerspoon/point-and-ask.lua") end },
+      { title = "Open Claude", fn = function() hs.application.launchOrFocusByBundleID(M.claudeBundle) end },
       { title = "Reload", fn = hs.reload },
+      { title = "-" },
+      { title = "Quit Point and Ask", shortcut = "q", fn = M.quit },
     }
   end)
 
   hs.alert.show("Point and Ask ready: " .. M.hotkeyLabel)
+  M.firstRun()
+end
+
+-- First launch: start at login, ask for Accessibility, and offer to install Bella.
+function M.firstRun()
+  if not hs.settings.get("pointAsk.welcomed") then
+    hs.settings.set("pointAsk.welcomed", true)
+    pcall(hs.autoLaunch, true)
+    local K = Voice.kokoro
+    if Settings and K and not K.installed() then
+      M.welcomeTimer = hs.timer.doAfter(1.5, function() Settings.open("voice") end)
+    end
+  end
+  if not hs.accessibilityState() then
+    hs.accessibilityState(true)              -- shows the macOS prompt
+    hs.alert.show("Allow Point and Ask in Accessibility. If it still does nothing, quit and reopen it.", 8)
+    -- macOS only applies the grant to a fresh process, so restart once it's on.
+    local tries = 0
+    M.axTimer = hs.timer.doEvery(2, function()
+      tries = tries + 1
+      if hs.accessibilityState() then M.axTimer:stop(); hs.relaunch()
+      elseif tries > 300 then M.axTimer:stop() end
+    end)
+  end
 end
 
 return M
